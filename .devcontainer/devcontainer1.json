@@ -1,0 +1,11 @@
+{
+    "name": "Windows Cloud PC para Roblox",
+    "image": "dockur/windows:latest",
+    "forwardPorts": [80],
+    "portsAttributes": {
+        "80": {
+            "label": "Area de Trabalho (Navegador)",
+            "onAutoForward": "openPreview"
+        }
+    }
+}
