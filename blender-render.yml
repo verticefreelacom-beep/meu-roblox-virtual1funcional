@@ -1,0 +1,44 @@
+name: Blender BLACK STORE Render
+on:
+  workflow_dispatch:
+    inputs:
+      samples: {description: "Cycles samples", default: "32"}
+      chunks: {description: "Parallel chunks (4-10)", default: "6"}
+jobs:
+  render:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      matrix:
+        chunk: [1,2,3,4,5,6]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Blender (official tarball)
+        run: |
+          sudo apt-get update && sudo apt-get install -y libxi6 libxkbcommon-x11-0 libegl1 ffmpeg
+          curl -L -o /tmp/blender.tar.xz https://download.blender.org/release/Blender4.2/blender-4.2.3-linux-x64.tar.xz
+          mkdir -p /tmp/blender && tar -xf /tmp/blender.tar.xz -C /tmp/blender --strip-components=1
+          /tmp/blender/blender --version
+      - name: Render chunk
+        run: |
+          TOTAL=600; CHUNKS=6; PER=$((TOTAL/CHUNKS))
+          START=$(( ( ${{ matrix.chunk }} - 1 ) * PER + 1 )); END=$(( ${{ matrix.chunk }} * PER ))
+          mkdir -p render
+          /tmp/blender/blender -b -P scene.py -- --frames $START-$END --samples ${{ inputs.samples }} --out render/frame_ --render
+      - uses: actions/upload-artifact@v4
+        with:
+          name: frames-${{ matrix.chunk }}
+          path: render/
+  assemble:
+    needs: render
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with: {pattern: frames-*, merge-multiple: true, path: render}
+      - name: Assemble MP4
+        run: |
+          sudo apt-get update && sudo apt-get install -y ffmpeg
+          ffmpeg -framerate 30 -i render/frame_%04d.png -c:v libx264 -pix_fmt yuv420p -crf 18 black-store-blender.mp4
+      - uses: actions/upload-artifact@v4
+        with: {name: black-store-blender-mp4, path: black-store-blender.mp4}
