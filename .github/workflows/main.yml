@@ -1,0 +1,263 @@
+name: Windows Cloud PC - AnyDesk
+
+on:
+  workflow_dispatch:
+    inputs:
+      duration_minutes:
+        description: "Minutos de vida da maquina (max 350)"
+        required: false
+        default: "340"
+      custom_password:
+        description: "Senha fixa do AnyDesk (vazio = gera aleatoria)"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: anydesk-cloud-pc
+  cancel-in-progress: false
+
+jobs:
+  cloud-pc:
+    name: Provisionar Windows Cloud PC
+    runs-on: windows-latest
+    timeout-minutes: 360
+
+    env:
+      DURATION_MINUTES: ${{ inputs.duration_minutes || '340' }}
+      CUSTOM_PASSWORD: ${{ inputs.custom_password }}
+
+    steps:
+      - name: Preparar workspace e deadline
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $dir = Join-Path $env:RUNNER_TEMP "adpc"
+          New-Item -ItemType Directory -Path $dir -Force | Out-Null
+          $mins = [int]$env:DURATION_MINUTES
+          if ($mins -lt 10) { $mins = 10 }
+          if ($mins -gt 350) { $mins = 350 }
+          $deadline = (Get-Date).ToUniversalTime().AddMinutes($mins)
+          $deadline.ToString("o") | Set-Content -Path (Join-Path $dir "deadline.txt") -Encoding utf8
+          Write-Host "Workspace: $dir"
+          Write-Host "Deadline: $($deadline.ToString('o')) ($mins min)"
+          Get-ChildItem $dir | Format-Table Name, Length
+
+      - name: Instalar AnyDesk como servico
+        shell: pwsh
+        timeout-minutes: 20
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ProgressPreference = 'SilentlyContinue'
+          $dir = Join-Path $env:RUNNER_TEMP "adpc"
+          New-Item -ItemType Directory -Path $dir -Force | Out-Null
+
+          function Find-Ad {
+            @(
+              "C:\Program Files (x86)\AnyDesk\AnyDesk.exe",
+              "C:\Program Files\AnyDesk\AnyDesk.exe"
+            ) | Where-Object { Test-Path $_ } | Select-Object -First 1
+          }
+          function Test-Pe([string]$path) {
+            if (-not (Test-Path $path)) { return $false }
+            if ((Get-Item $path).Length -lt 1MB) { return $false }
+            $b = [System.IO.File]::ReadAllBytes($path)
+            return ($b[0] -eq 0x4D -and $b[1] -eq 0x5A)
+          }
+          $ad = Find-Ad
+          if (-not $ad) {
+            Write-Host "Fonte 1: Chocolatey"
+            try {
+              choco install anydesk -y --no-progress --ignore-checksums 2>&1 | Write-Host
+            } catch { Write-Host "Chocolatey falhou: $_" }
+            Start-Sleep -Seconds 10
+            $ad = Find-Ad
+          }
+          if (-not $ad) {
+            Write-Host "Fonte 2: winget"
+            try {
+              winget install --id AnyDesk.AnyDesk -e --silent --accept-package-agreements --accept-source-agreements 2>&1 | Write-Host
+            } catch { Write-Host "winget falhou: $_" }
+            Start-Sleep -Seconds 10
+            $ad = Find-Ad
+          }
+          if (-not $ad) {
+            Write-Host "Fonte 3: download direto"
+            $tmp = Join-Path $dir "AnyDesk-setup.exe"
+            $urls = @(
+              "https://download.anydesk.com/AnyDesk.exe",
+              "https://download.anydesk.com/AnyDesk.exe?os=win&arch=x64",
+              "https://download.anydesk.com/AnyDesk.exe?os=win&arch=x86"
+            )
+            foreach ($u in $urls) {
+              try {
+                Write-Host "  tentando $u"
+                Invoke-WebRequest -Uri $u -OutFile $tmp -UseBasicParsing -MaximumRedirection 5 -TimeoutSec 120
+                if (Test-Pe $tmp) { Write-Host "  binario valido"; break }
+              } catch { Write-Host "  falhou: $($_.Exception.Message)" }
+              Start-Sleep -Seconds 3
+            }
+            if (Test-Pe $tmp) {
+              $target = "C:\Program Files (x86)\AnyDesk"
+              Start-Process -FilePath $tmp -ArgumentList @('--install', $target, '--start-with-win', '--silent') -Wait
+              Start-Sleep -Seconds 15
+              $ad = Find-Ad
+            }
+          }
+          if (-not $ad) { throw "Todas as fontes de instalacao falharam." }
+          Write-Host "AnyDesk localizado em: $ad"
+          Set-Content -Path (Join-Path $dir "adpath.txt") -Value $ad -Encoding utf8
+
+          $svc = Get-Service -Name "AnyDesk" -ErrorAction SilentlyContinue
+          if (-not $svc) {
+            Write-Host "Servico ausente, registrando..."
+            Start-Process -FilePath $ad -ArgumentList @('--install', 'C:\Program Files (x86)\AnyDesk', '--silent') -Wait
+            Start-Sleep -Seconds 15
+            $svc = Get-Service -Name "AnyDesk" -ErrorAction SilentlyContinue
+          }
+          if (-not $svc) { throw "Servico AnyDesk nao foi criado." }
+          Set-Service -Name "AnyDesk" -StartupType Automatic
+          if ($svc.Status -ne 'Running') { Start-Service -Name "AnyDesk" }
+          Start-Sleep -Seconds 8
+
+          $pw = $env:CUSTOM_PASSWORD
+          if ([string]::IsNullOrWhiteSpace($pw)) {
+            $alphabet = "abcdefghjkmnpqrstuvwxyz23456789".ToCharArray()
+            $pw = "Ad-" + (-join (1..12 | ForEach-Object { $alphabet | Get-Random }))
+          }
+          $pw | & $ad --set-password | Out-Null
+          Set-Content -Path (Join-Path $dir "password.txt") -Value $pw -Encoding utf8
+          Write-Host "Acesso nao assistido configurado."
+
+      - name: Obter ID e publicar acesso
+        shell: pwsh
+        timeout-minutes: 10
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $dir = Join-Path $env:RUNNER_TEMP "adpc"
+
+          $adFile = Join-Path $dir "adpath.txt"
+          $pwFile = Join-Path $dir "password.txt"
+          $dlFile = Join-Path $dir "deadline.txt"
+
+          if (-not (Test-Path $adFile)) { throw "adpath.txt nao encontrado" }
+          if (-not (Test-Path $pwFile)) { throw "password.txt nao encontrado" }
+
+          $ad = Get-Content -Path $adFile -Raw
+          if ($null -eq $ad) { throw "adpath.txt vazio" }
+          $ad = $ad.Trim()
+
+          $pw = Get-Content -Path $pwFile -Raw
+          if ($null -eq $pw) { throw "password.txt vazio" }
+          $pw = $pw.Trim()
+
+          $deadlineUtc = "desconhecido"
+          if (Test-Path $dlFile) {
+            $rawDl = Get-Content -Path $dlFile -Raw
+            if ($null -ne $rawDl) { $deadlineUtc = $rawDl.Trim() }
+          }
+
+          $id = $null
+          for ($i = 0; $i -lt 36; $i++) {
+            $raw = (& $ad --get-id 2>$null | Out-String)
+            $candidate = ($raw -replace '\s', '').Trim()
+            if ($candidate -match '^\d{6,12}$') { $id = $candidate; break }
+            Start-Sleep -Seconds 5
+          }
+          if (-not $id) { throw "Nao foi possivel obter um ID valido." }
+
+          Set-Content -Path (Join-Path $dir "id.txt") -Value $id -Encoding utf8
+
+          Write-Host "::notice title=AnyDesk pronto::ID=$id  SENHA=$pw"
+          Write-Host "ID: $id" -ForegroundColor Yellow
+          Write-Host "SENHA: $pw" -ForegroundColor Yellow
+
+          $out = $env:GITHUB_STEP_SUMMARY
+          if ($out) {
+            Add-Content -Path $out -Value '### AnyDesk Cloud PC online'
+            Add-Content -Path $out -Value ''
+            Add-Content -Path $out -Value '| Campo | Valor |'
+            Add-Content -Path $out -Value '|---|---|'
+            Add-Content -Path $out -Value "| **ID AnyDesk** | $id |"
+            Add-Content -Path $out -Value "| **Senha** | $pw |"
+            Add-Content -Path $out -Value "| **Expira (UTC)** | $deadlineUtc |"
+            Add-Content -Path $out -Value ''
+            Add-Content -Path $out -Value 'Abra o AnyDesk, digite o ID e informe a senha.'
+          }
+
+      - name: Keep-alive e auto-recuperacao
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $dir = Join-Path $env:RUNNER_TEMP "adpc"
+
+          $adFile = Join-Path $dir "adpath.txt"
+          $pwFile = Join-Path $dir "password.txt"
+          $dlFile = Join-Path $dir "deadline.txt"
+
+          $ad = $null
+          $pw = $null
+
+          if (Test-Path $adFile) { $ad = (Get-Content -Path $adFile -Raw).Trim() }
+          if (Test-Path $pwFile) { $pw = (Get-Content -Path $pwFile -Raw).Trim() }
+
+          if (-not $ad) { throw "adpath.txt ausente" }
+          if (-not $pw) { throw "password.txt ausente" }
+
+          $deadline = (Get-Date).ToUniversalTime().AddMinutes(340)
+          if (Test-Path $dlFile) {
+            $rawDl = (Get-Content -Path $dlFile -Raw)
+            if ($rawDl) {
+              try { $deadline = [datetime]::Parse($rawDl.Trim()).ToUniversalTime() } catch { }
+            }
+          }
+
+          Write-Host "Monitorando ate $($deadline.ToString('o'))"
+          $lastBeat = Get-Date
+
+          while ((Get-Date).ToUniversalTime() -lt $deadline) {
+            $svc = Get-Service -Name "AnyDesk" -ErrorAction SilentlyContinue
+            $proc = Get-Process -Name "AnyDesk" -ErrorAction SilentlyContinue
+
+            $alive = $false
+            if ($svc -and $proc) {
+              if ($svc.Status -eq 'Running') { $alive = $true }
+            }
+
+            if (-not $alive) {
+              $now = (Get-Date).ToString('HH:mm:ss')
+              Write-Host "[$now] caido, recuperando..." -ForegroundColor Red
+              if ($svc) {
+                Start-Service -Name "AnyDesk" -ErrorAction SilentlyContinue
+              } else {
+                Start-Process -FilePath $ad -ArgumentList @('--start-with-win') -ErrorAction SilentlyContinue
+              }
+              Start-Sleep -Seconds 10
+              $pw | & $ad --set-password | Out-Null
+              Start-Sleep -Seconds 5
+            }
+
+            $elapsed = ((Get-Date) - $lastBeat).TotalMinutes
+            if ($elapsed -ge 5) {
+              $left = [math]::Round(($deadline - (Get-Date).ToUniversalTime()).TotalMinutes)
+              $cur = ((& $ad --get-id 2>$null | Out-String) -replace '\s', '').Trim()
+              $now = (Get-Date).ToString('HH:mm:ss')
+              Write-Host "[$now] vivo | ID=$cur | restam $left min"
+              $lastBeat = Get-Date
+            }
+
+            Start-Sleep -Seconds 30
+          }
+          Write-Host "Tempo esgotado."
+
+      - name: Limpeza
+        if: always()
+        shell: pwsh
+        run: |
+          $dir = Join-Path $env:RUNNER_TEMP "adpc"
+          if (Test-Path $dir) {
+            Remove-Item $dir -Recurse -Force -ErrorAction SilentlyContinue
+          }
+          Write-Host "Limpeza concluida."
